@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BL-3 — invoicing studio</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2563eb; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; max-width: 1100px; margin-inline: auto; }
+  h1 { font-size: 26px; margin: 0 0 4px; } .sub { opacity: .75; margin: 0 0 20px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+  textarea { width: 100%; min-height: 420px; font-family: ui-monospace, monospace; font-size: 13px;
+    padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: transparent; color: inherit; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer;
+    background: transparent; color: inherit; margin: 0 6px 8px 0; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .card { border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .row { display: flex; justify-content: space-between; padding: 4px 0; }
+  .due { font-weight: 700; font-size: 20px; border-top: 1px solid var(--line); margin-top: 8px; padding-top: 10px; }
+  .badge { display: inline-block; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px; text-transform: capitalize; }
+  .warn { color: #b45309; } .err { color: #dc2626; } pre { white-space: pre-wrap; font-size: 13px; }
+  table { width: 100%; border-collapse: collapse; } td, th { padding: 6px 4px; border-bottom: 1px solid var(--line); text-align: left; }
+  .n { text-align: right; }
+</style>
+</head>
+<body>
+<h1>BL-3 invoicing studio</h1>
+<p class="sub">Paste a ledger (array of invoices) or one invoice. Everything runs on this machine — nothing is uploaded, and reminders are drafts only.</p>
+<div class="grid">
+  <section>
+    <div>
+      <button class="primary" id="calc">Calculate</button>
+      <button id="example">Load example ledger</button>
+      <button id="download">Download printable HTML</button>
+    </div>
+    <textarea id="input" spellcheck="false" aria-label="Invoice JSON"></textarea>
+    <p id="messages"></p>
+  </section>
+  <section id="output" aria-live="polite"></section>
+</div>
+<script>
+const input = document.getElementById('input');
+const output = document.getElementById('output');
+const messages = document.getElementById('messages');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function post(path, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function parseInput() {
+  const data = JSON.parse(input.value);
+  return Array.isArray(data) ? { invoices: data } : { invoice: data };
+}
+async function calculate() {
+  messages.textContent = '';
+  try {
+    const parsed = parseInput();
+    if (parsed.invoices) {
+      const report = await post('/api/report', parsed);
+      const cards = Object.values(report.byCurrency).map((cur) => `
+        <div class="card"><h2>${esc(cur.currency)}</h2>
+        <div class="row"><span>Invoiced</span><strong>${esc(cur.formatted.invoiced)}</strong></div>
+        <div class="row"><span>Collected (${cur.collectionRate ?? '—'}%)</span><span>${esc(cur.formatted.collected)}</span></div>
+        <div class="row"><span>Outstanding</span><span>${esc(cur.formatted.outstanding)}</span></div>
+        <div class="row"><span>Overdue</span><span>${esc(cur.formatted.overdue)}</span></div>
+        <div class="row"><span>Tax</span><span>${esc(cur.formatted.tax)}</span></div></div>`).join('');
+      const aging = Object.entries(report.aging).map(([cur, b]) =>
+        `<div class="card"><h3>Aging (${esc(cur)})</h3><table>${Object.entries(b).map(([k, v]) =>
+          `<tr><td>${esc(k)} days</td><td class="n">${(v / 100).toFixed(2)}</td></tr>`).join('')}</table></div>`).join('');
+      const clients = `<div class="card"><h3>Clients by outstanding</h3><table>
+        <tr><th>Client</th><th>Cur</th><th class="n">Outstanding</th><th class="n">Overdue</th></tr>
+        ${report.byClient.map((c) => `<tr><td>${esc(c.client)}</td><td>${esc(c.currency)}</td>
+          <td class="n">${(c.outstandingMinor / 100).toFixed(2)}</td><td class="n">${c.overdue}</td></tr>`).join('')}
+        </table></div>`;
+      output.innerHTML = cards + aging + clients;
+    } else {
+      const result = await post('/api/calc', parsed);
+      const c = result.calculation;
+      messages.innerHTML = result.errors.map((e) => `<span class="err">${esc(e)}</span>`).join('<br>')
+        + result.warnings.map((w) => `<span class="warn">${esc(w)}</span>`).join('<br>');
+      output.innerHTML = `<div class="card">
+        <h2>Invoice ${esc(c.number || '')} <span class="badge">${esc(c.status)}</span></h2>
+        <p>Due ${esc(c.dueDate || '—')}${c.daysOverdue ? ` · ${c.daysOverdue} days overdue` : ''}</p>
+        <table><tr><th>Description</th><th class="n">Qty</th><th class="n">Amount</th></tr>
+        ${c.lines.map((l) => `<tr><td>${esc(l.description)}</td><td class="n">${l.quantity}</td>
+          <td class="n">${(l.totalMinor / 100).toFixed(2)}</td></tr>`).join('')}</table>
+        <div class="row"><span>Subtotal</span><span>${esc(c.formatted.subtotal)}</span></div>
+        <div class="row"><span>Discount</span><span>-${esc(c.formatted.discount)}</span></div>
+        <div class="row"><span>Tax</span><span>${esc(c.formatted.tax)}</span></div>
+        <div class="row"><span>Total</span><span>${esc(c.formatted.total)}</span></div>
+        <div class="row"><span>Paid</span><span>${esc(c.formatted.paid)}</span></div>
+        <div class="row due"><span>Balance due</span><span>${esc(c.formatted.amountDue)}</span></div></div>`;
+    }
+  } catch (e) {
+    messages.innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+document.getElementById('calc').addEventListener('click', calculate);
+document.getElementById('example').addEventListener('click', async () => {
+  const data = await (await fetch('/api/example')).json();
+  input.value = JSON.stringify(data, null, 2);
+  calculate();
+});
+document.getElementById('download').addEventListener('click', async () => {
+  try {
+    const parsed = parseInput();
+    const invoice = parsed.invoice || parsed.invoices[0];
+    const { text } = await post('/api/export', { invoice, format: 'html' });
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/html' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = `invoice-${invoice.number || 'bl3'}.html`; a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) { messages.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+});
+input.value = JSON.stringify({
+  number: 'INV-2026-0001', currency: 'USD', issueDate: '2026-12-01', paymentTermsDays: 14,
+  seller: { name: 'Your Studio' }, client: { name: 'Client Co' },
+  items: [{ description: 'Design work', quantity: 2.5, unitPrice: 80, taxRate: 10 }],
+  payments: []
+}, null, 2);
+calculate();
+</script>
+</body>
+</html>
